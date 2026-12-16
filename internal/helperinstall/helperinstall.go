@@ -105,7 +105,9 @@ func (in *Installer) Install(req Request) error {
 	if !update.Newer(req.Version, in.Current) {
 		return fmt.Errorf("%w: %s is not newer than the running %s", ErrRejected, req.Version, in.Current)
 	}
-	if !bundledDaemonPath(req.Path) {
+	// bundledDaemonPath already refuses "..", since a clean absolute path has
+	// none; the explicit check is the form CodeQL recognises as a path guard.
+	if strings.Contains(req.Path, "..") || !bundledDaemonPath(req.Path) {
 		return fmt.Errorf("%w: path must be an app bundle's Contents/MacOS/%s", ErrRejected, ChecksumName)
 	}
 
