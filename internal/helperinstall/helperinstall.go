@@ -20,9 +20,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
+	"syscall"
 
 	"github.com/doldoldol21/netscope/internal/update"
 )
@@ -102,8 +105,8 @@ func (in *Installer) Install(req Request) error {
 	if !update.Newer(req.Version, in.Current) {
 		return fmt.Errorf("%w: %s is not newer than the running %s", ErrRejected, req.Version, in.Current)
 	}
-	if !filepath.IsAbs(req.Path) {
-		return fmt.Errorf("%w: path must be absolute", ErrRejected)
+	if !bundledDaemonPath(req.Path) {
+		return fmt.Errorf("%w: path must be an app bundle's Contents/MacOS/%s", ErrRejected, ChecksumName)
 	}
 
 	// Read the candidate once, into memory. Everything below — the hash, the
@@ -131,19 +134,50 @@ func (in *Installer) Install(req Request) error {
 	return replaceFile(in.HelperPath, candidate)
 }
 
-// readCapped reads a regular file of at most max bytes.
+// bundledDaemonPath reports whether path has the one shape the app ever sends:
+// the netscoped sitting next to the app's own executable, an absolute, clean
+// "<something>.app/Contents/MacOS/netscoped". The daemon reads the file as
+// root, so anything else — a root-only file elsewhere, a path with "..", a
+// differently named binary — is refused before it is opened, and a caller
+// cannot use the error to learn whether some other file exists.
+func bundledDaemonPath(path string) bool {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false
+	}
+	macos := filepath.Dir(path)
+	contents := filepath.Dir(macos)
+	bundle := filepath.Dir(contents)
+	return filepath.Base(path) == ChecksumName &&
+		filepath.Base(macos) == "MacOS" &&
+		filepath.Base(contents) == "Contents" &&
+		strings.HasSuffix(bundle, ".app") && len(filepath.Base(bundle)) > len(".app")
+}
+
+// errUnreadable hides why a candidate could not be read. The details (missing,
+// a symlink, too big) only matter to whoever is probing, and they are root's
+// view of the disk, not the caller's.
+var errUnreadable = errors.New("the candidate is not a readable regular file within the size limit")
+
+// readCapped reads a regular file of at most max bytes. It opens the file once
+// and checks what it opened, not the path, so swapping the path for a symlink
+// or a larger file between the check and the read changes nothing:
+// O_NOFOLLOW refuses a symlink as the last component, O_NONBLOCK keeps a FIFO
+// from hanging the handler, and the read itself stops at max+1 bytes.
 func readCapped(path string, max int64) ([]byte, error) {
-	st, err := os.Stat(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, err
+		return nil, errUnreadable
 	}
-	if !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > max {
+		return nil, errUnreadable
 	}
-	if st.Size() > max {
-		return nil, fmt.Errorf("%s is %d bytes, over the %d limit", path, st.Size(), max)
+	b, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil || int64(len(b)) > max {
+		return nil, errUnreadable
 	}
-	return os.ReadFile(path)
+	return b, nil
 }
 
 // replaceFile writes data next to dst and renames it into place, so launchd
