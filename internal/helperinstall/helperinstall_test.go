@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // fixture is an installer pointed at a temp dir, with a fake GitHub that
@@ -25,7 +27,7 @@ func newFixture(t *testing.T, current, tag string) *fixture {
 	dir := t.TempDir()
 	f := &fixture{
 		helper:    filepath.Join(dir, "io.netscope.daemon"),
-		candidate: filepath.Join(dir, "bundle", "netscoped"),
+		candidate: filepath.Join(dir, "netscope.app", "Contents", "MacOS", "netscoped"),
 		newBytes:  []byte("new daemon " + tag),
 	}
 	if err := os.WriteFile(f.helper, []byte("old daemon"), 0o755); err != nil {
@@ -149,7 +151,8 @@ func TestInstallRefusesWhenItCannotVouch(t *testing.T) {
 	})
 	t.Run("candidate missing", func(t *testing.T) {
 		f := newFixture(t, "v0.27.0", "v0.28.0")
-		if err := f.in.Install(Request{Path: f.candidate + ".nope", Version: "v0.28.0"}); !errors.Is(err, ErrRejected) {
+		os.Remove(f.candidate)
+		if err := f.in.Install(Request{Path: f.candidate, Version: "v0.28.0"}); !errors.Is(err, ErrRejected) {
 			t.Fatalf("err = %v, want ErrRejected", err)
 		}
 	})
@@ -182,5 +185,76 @@ func TestInstallNeedsRootAndALaunchdService(t *testing.T) {
 	}
 	if _, err := os.Stat(f.helper); err == nil {
 		t.Fatal("created a helper copy without a migrated plist")
+	}
+}
+
+func TestInstallOnlyReadsTheBundledDaemon(t *testing.T) {
+	f := newFixture(t, "v0.27.0", "v0.28.0")
+	root := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(f.candidate))))
+	for _, p := range []string{
+		"/var/root/.ssh/id_ed25519",
+		filepath.Join(root, "bundle", "netscoped"),                                // not in a bundle
+		filepath.Join(root, "netscope.app", "Contents", "Resources", "netscoped"), // wrong folder
+		filepath.Join(root, "netscope.app", "Contents", "MacOS", "netscope"),      // wrong binary
+		filepath.Join(root, ".app", "Contents", "MacOS", "netscoped"),             // no bundle name
+		root + "/x/../netscope.app/Contents/MacOS/netscoped",                      // not clean
+		"netscope.app/Contents/MacOS/netscoped",                                   // relative
+	} {
+		err := f.in.Install(Request{Path: p, Version: "v0.28.0"})
+		if !errors.Is(err, ErrRejected) {
+			t.Errorf("%s: err = %v, want ErrRejected", p, err)
+		}
+	}
+	if len(f.fetched) != 0 {
+		t.Errorf("fetched %v for paths that were never going to be read", f.fetched)
+	}
+}
+
+func TestInstallRefusesASymlinkedCandidate(t *testing.T) {
+	f := newFixture(t, "v0.27.0", "v0.28.0")
+	real := filepath.Join(t.TempDir(), "netscoped")
+	if err := os.WriteFile(real, f.newBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(f.candidate)
+	if err := os.Symlink(real, f.candidate); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.in.Install(Request{Path: f.candidate, Version: "v0.28.0"}); !errors.Is(err, ErrRejected) {
+		t.Fatalf("err = %v, want ErrRejected", err)
+	}
+	if f.helperBytes(t) != "old daemon" {
+		t.Fatal("helper changed")
+	}
+}
+
+func TestReadCapped(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "f")
+	if err := os.WriteFile(file, []byte("12345"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := readCapped(file, 5); err != nil || string(b) != "12345" {
+		t.Fatalf("at the limit: %q, %v", b, err)
+	}
+	if _, err := readCapped(file, 4); err == nil {
+		t.Fatal("read a file over the limit")
+	}
+	if _, err := readCapped(dir, 1<<20); err == nil {
+		t.Fatal("read a directory")
+	}
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skip("mkfifo:", err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := readCapped(fifo, 1<<20); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("read a FIFO")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("opening a FIFO hung")
 	}
 }
