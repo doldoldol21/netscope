@@ -7,6 +7,13 @@ Releases before 0.30.0 are described there only.
 
 ## Unreleased
 
+## 0.30.8 — 2026-12-16
+
+- The daemon is stricter about the file it installs as its own update: it only
+  reads `netscoped` from inside an app bundle, never through a symlink, and no
+  longer reveals whether other files on the disk exist.
+- Updated dependencies: Wails 2.17.2 and the SQLite driver 1.64.0.
+
 ## 0.30.7 — 2026-11-09
 
 - The name peek opens beside the name instead of below it, so it no longer
