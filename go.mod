@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/google/gopacket v1.1.19
-	github.com/wailsapp/wails/v2 v2.17.2
+	github.com/wailsapp/wails/v2 v2.17.3
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.64.0
